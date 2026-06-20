@@ -8,12 +8,15 @@
   6. Agent 2  — final verdict + recruiter action
 """
 
+import os
 from datetime import datetime, timedelta
 
 from sqlalchemy.orm import Session
 
 from app import models
 from app.agents import intake_agent, judge_agent
+
+USE_DEPENDENCY_PIPELINE = os.getenv("USE_DEPENDENCY_PIPELINE", "false").lower() == "true"
 from app.services.patient_service import get_patient_summary
 from app.services.retrieval import (
     sections_to_chunks,
@@ -66,12 +69,18 @@ def run_pipeline(
     patient_id: int,
     trial_id: int,
     force_rerun: bool = False,
+    include_timeline: bool = True,
 ) -> tuple[models.EligibilityAssessment, dict]:
     """
     Run the 2-agent pipeline for a patient × trial pair.
     Returns (assessment, pipeline_steps) where pipeline_steps contains
     the intermediate outputs of all 4 agent invocations.
     """
+    if USE_DEPENDENCY_PIPELINE:
+        from app.agents.dep_orchestrator import DependencyOrchestrator
+        result = DependencyOrchestrator(db).run(patient_id, trial_id, include_timeline=include_timeline)
+        return _persist_dep_result(db, patient_id, trial_id, result, force_rerun)
+
     patient = db.query(models.Patient).get(patient_id)
     trial   = db.query(models.ClinicalTrial).get(trial_id)
 
@@ -234,6 +243,73 @@ def _create_follow_up_reminder(
     )
     db.add(reminder)
     return reminder
+
+
+def _persist_dep_result(
+    db: Session,
+    patient_id: int,
+    trial_id: int,
+    result: dict,
+    force_rerun: bool,
+) -> tuple[models.EligibilityAssessment, dict]:
+    """Map dependency pipeline result to the existing assessment model and persist."""
+    patient = db.query(models.Patient).get(patient_id)
+    trial   = db.query(models.ClinicalTrial).get(trial_id)
+
+    existing = (
+        db.query(models.EligibilityAssessment)
+        .filter_by(patient_id=patient_id, trial_id=trial_id)
+        .first()
+    )
+    if existing and not force_rerun:
+        steps = {"dep_pipeline": result}
+        return existing, steps
+
+    if existing:
+        assessment = existing
+    else:
+        assessment = models.EligibilityAssessment(patient_id=patient_id, trial_id=trial_id)
+        db.add(assessment)
+
+    scores = result.get("scores") or {}
+    assessment.score_diagnosis_match = scores.get("diagnosis_match")
+    assessment.score_exclusion_check = scores.get("exclusion_check")
+    assessment.score_age_eligibility = scores.get("age_eligibility")
+    assessment.score_medications      = scores.get("medications")
+    assessment.score_labs_vitals      = scores.get("labs_vitals")
+    assessment.score_allergies        = scores.get("allergies")
+    assessment.score_social_history   = scores.get("social_history")
+    assessment.composite_score        = result.get("composite_score")
+    assessment.is_eligible            = result.get("is_eligible")
+    assessment.agent1_reasoning       = result.get("reasoning")
+    assessment.agent1_structured_data = result
+    assessment.agent2_verdict         = result.get("is_eligible")
+    assessment.agent2_confidence      = "high" if result.get("composite_score") else "low"
+    assessment.agent2_reasoning       = result.get("reasoning")
+    assessment.agent2_overrides       = {}
+
+    action_str = result.get("action_type", "coordinator_review")
+    assessment.action_type     = ACTION_TYPE_MAP.get(action_str, models.ActionType.COORDINATOR_REVIEW)
+    assessment.action_priority = PRIORITY_MAP.get(result.get("priority", "medium"), models.ActionPriority.MEDIUM)
+    assessment.action_reasoning  = result.get("recruiter_message")
+    assessment.coordinator_notes = result.get("coordinator_notes")
+    assessment.updated_at        = datetime.utcnow()
+
+    db.flush()
+
+    reminder = None
+    if assessment.action_type == models.ActionType.COORDINATOR_REVIEW:
+        reminder = _create_coordinator_review_reminder(db, patient, assessment, result)
+
+    db.commit()
+    db.refresh(assessment)
+
+    if reminder:
+        from app.services.reminder_service import pg_notify_reminder
+        db.refresh(reminder)
+        pg_notify_reminder(db, reminder, event="new")
+
+    return assessment, {"dep_pipeline": result}
 
 
 COORDINATOR_REVIEW_INTERVAL_DAYS = 14

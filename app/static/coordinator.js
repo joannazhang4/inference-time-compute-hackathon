@@ -290,15 +290,57 @@ App.renderCoordAssess = function () {
     const patient = patients[pi], trial = App.data.trials[ti];
     const force = App.qs("#asForce").checked;
     const out = App.qs("#asResult");
-    out.innerHTML = '<div class="card"><div class="card-pad"><div class="placeholder"><span class="spinner dark"></span><p style="margin-top:12px">Running 2-agent eligibility pipeline…</p></div></div></div>';
+    out.innerHTML = '<div class="card"><div class="card-pad"><div class="placeholder"><span class="spinner dark"></span><p style="margin-top:12px">Running eligibility pipeline…</p></div></div></div>';
 
     let r = null;
-    if (patient && patient.id != null) {
-      try { r = await App.api("/trials/" + trial.code + "/assess/" + patient.id + "?force_rerun=" + force, { method: "POST" }); } catch (e) {}
+    const isReal = patient && patient.id != null;
+
+    if (isReal) {
+      try {
+        // Phase 1: fast — skip timeline so the result renders immediately
+        r = await App.api(
+          "/trials/" + trial.code + "/assess/" + patient.id +
+          "?force_rerun=" + force + "&include_timeline=false",
+          { method: "POST" }
+        );
+      } catch (e) {}
     }
     if (!r) r = App._demoAssessment(patient, trial);
+
     out.innerHTML = App._assessmentCard(r, patient, trial);
     App._wireCoordDecision(r, patient, trial);
+
+    // Phase 2: async timeline fetch for non-disqualified dep-pipeline results
+    const _isDisq = r.action_type === "disqualified" || r.action_type === "ActionType.DISQUALIFIED";
+    if (isReal && !_isDisq && r.pipeline_steps && r.pipeline_steps.dep_pipeline) {
+      const tlSlot = out.querySelector(".dep-timeline-slot");
+      if (tlSlot) {
+        tlSlot.innerHTML =
+          '<div class="placeholder" style="padding:18px 0">' +
+          '<span class="spinner dark"></span>' +
+          '<p style="margin-top:10px;font-size:13.5px;color:var(--muted)">Generating enrollment timeline…</p>' +
+          '</div>';
+        try {
+          const tl = await App.api(
+            "/trials/" + trial.code + "/assess/" + patient.id + "/timeline",
+            { method: "POST" }
+          );
+          if (tl && tl.timeline) {
+            // Patch the dep_pipeline data and re-render just the timeline block
+            r.pipeline_steps.dep_pipeline.timeline = tl.timeline;
+            Object.assign(r, {
+              timeline: tl.timeline.timeline,
+              milestones: tl.timeline.milestones,
+              patient_benefit: tl.timeline.patient_benefit,
+              risk_flags: tl.timeline.risk_flags,
+            });
+            tlSlot.innerHTML = App._depTimelineBody(tl.timeline);
+          }
+        } catch (e) {
+          tlSlot.innerHTML = '<p style="font-size:13px;color:var(--muted);padding:8px 0">Timeline unavailable — re-run to generate.</p>';
+        }
+      }
+    }
   });
 };
 
@@ -310,14 +352,33 @@ App._demoAssessment = function (patient, trial) {
   const sc = n => Math.round(Math.max(40, Math.min(100, ((seed * n) % 60 + 40))));
   const action = eligible ? "proceed_recruitment" : needsReview ? "coordinator_review" : "disqualified";
 
-  const a1InitialReasoning = "Structured screening found the participant's primary diagnosis aligns with the protocol's required indication. Age and core inclusion criteria appear satisfied. HbA1c and renal function values were not explicitly found in the retrieved sections — flagged as data gaps for auditor review.";
-  const critiqueReasoning = "Agent 1's diagnosis match and age scoring appear well-supported. However, the labs_vitals score should be treated as provisional — HbA1c and eGFR were not confirmed from the retrieved chunks. The exclusion_check score may be inflated if active contraindications exist in sections not yet retrieved.";
-  const a1RefinedReasoning = "After reviewing the gap-filling sections, HbA1c was confirmed within the protocol's required range and no active renal insufficiency was noted. The exclusion criteria remain unsatisfied, supporting the initial eligibility direction. Confidence in the labs_vitals and exclusion_check scores has increased.";
-  const a2FinalReasoning = eligible
-    ? "Full pipeline confirms eligibility. Both structured scoring and gap-filled evidence support proceeding. No critical flags remain. Recommend coordinator outreach for consent scheduling this week."
+  const reconReasoning = eligible
+    ? "Evidence and blind assessments converge on eligibility. Diagnosis match is strong and no hard exclusion criteria were triggered. Reconciliation confirms the composite score with high confidence — recommend proceeding to consent scheduling."
     : needsReview
-    ? "Pipeline identified borderline criteria that could not be fully resolved from available records. Manual chart review is warranted before any outreach — specifically to confirm the lab values and rule out excluded conditions."
-    : "Hard exclusion criteria confirmed across both agent passes. Patient does not meet the minimum composite threshold and at least one disqualifying condition was identified. Disqualification is recommended.";
+    ? "Borderline composite score with minor divergence between evidence and blind assessments on labs_vitals. Reconciliation flagged incomplete lab confirmation as the primary uncertainty. Manual review of the most recent lab panel is required before any outreach."
+    : "Both evidence and blind assessments independently confirmed a disqualifying exclusion criterion. Reconciliation finds no disagreement — composite is below threshold and a hard exclusion is present.";
+
+  const blindReasoning = eligible
+    ? "Independent assessment without prior scores found strong primary diagnosis alignment and no excluded medications. Eligibility appears supported by raw clinical data alone."
+    : "Independent assessment identified borderline criteria. Without access to scored dimensions, the exclusion check is the primary uncertainty — chart verification is recommended before final decision.";
+
+  const divergences = needsReview
+    ? [{ dimension: "labs_vitals", blind: Math.max(30, sc(4) - 18), composite: sc(4), explanation: "Evidence agent had access to HbA1c and eGFR fragments; blind assessor lacked lab confirmation and scored more conservatively." }]
+    : [];
+
+  const milestones = eligible
+    ? [
+        { week: 1, milestone: "Initial consent discussion and pre-screening visit", risk: "low" },
+        { week: 2, milestone: "Confirm baseline labs within protocol window", risk: "low" },
+        { week: 3, milestone: "Formal eligibility sign-off and randomisation", risk: "medium" },
+        { week: 4, milestone: "Treatment initiation and Week 1 safety check", risk: "low" },
+      ]
+    : needsReview
+    ? [
+        { week: 1, milestone: "Obtain and review missing lab values (HbA1c, eGFR)", risk: "high" },
+        { week: 2, milestone: "Re-screen if labs meet criteria; defer if not", risk: "medium" },
+      ]
+    : [];
 
   return {
     is_eligible: eligible,
@@ -328,78 +389,74 @@ App._demoAssessment = function (patient, trial) {
     },
     action_type: action,
     action_priority: eligible ? "medium" : needsReview ? "high" : "low",
+    reasoning: reconReasoning,
+    flags: needsReview ? ["labs_vitals score provisional — HbA1c and eGFR not confirmed from record"] : [],
+    data_still_needed: needsReview ? ["Most recent HbA1c (within 90 days)", "eGFR / serum creatinine"] : [],
+    timeline: eligible ? "Estimated 3–4 weeks from first contact to treatment initiation, assuming labs confirmed at baseline visit." : null,
+    milestones,
+    patient_benefit: eligible ? "Trial protocol targets the patient's confirmed primary indication. The intervention addresses a mechanism directly relevant to the patient's current treatment gap." : null,
+    risk_flags: eligible ? ["Confirm current medication list has not changed since PDF upload", "Verify no new contraindications at baseline visit"] : [],
+    recruiter_pattern: needsReview ? "Borderline lab case — similar to 3 prior patients where coordinator approved after chart review" : eligible ? "Strong match — aligns with 5 successfully enrolled patients in this trial" : "Exclusion pattern — matches prior disqualifications on the same criterion",
+    override_risk: needsReview ? "medium" : "low",
+    recruiter_message: eligible ? "Strong candidate — recommend contacting this week to schedule consent visit." : needsReview ? "Borderline case — coordinator should review chart before any outreach." : "Patient does not qualify for this trial based on confirmed criteria.",
     coordinator_notes: needsReview ? "Please confirm HbA1c and eGFR from the most recent labs before proceeding." : null,
     pipeline_steps: {
-      a1_initial: {
-        reasoning: a1InitialReasoning,
-        scores: { diagnosis_match: sc(7), exclusion_check: sc(3) - 8, age_eligibility: sc(5), medications: sc(9), labs_vitals: Math.max(30, sc(4) - 15), allergies: sc(6), social_history: sc(8) },
-        composite_score: Math.max(0, composite - 6),
-        is_eligible: composite - 6 >= 75,
-        key_inclusion_factors: ["Primary diagnosis matches required indication", "Age within protocol window", "No excluded medications found"],
-        key_exclusion_factors: [],
-        data_gaps: ["HbA1c value not found in retrieved sections", "eGFR / renal function not confirmed", "Smoking status unclear from available records"]
-      },
-      critique: {
-        reasoning: critiqueReasoning,
-        agrees_with_agent1: composite >= 70,
-        confidence: eligible ? "medium" : "low",
-        score_corrections: sc(4) < 60 ? { labs_vitals: { agent1_score: Math.max(30, sc(4) - 15), corrected_score: Math.max(25, sc(4) - 20), rationale: "Lab values not confirmed from source — score should remain provisional" } } : {},
-        critical_flags: composite < 50 ? ["Exclusion criterion may be present — requires chart verification"] : [],
-        data_gaps: ["HbA1c from most recent labs", "eGFR and creatinine", "Current smoking status"]
-      },
-      a1_refined: {
-        reasoning: a1RefinedReasoning,
-        scores: { diagnosis_match: sc(7), exclusion_check: sc(3), age_eligibility: sc(5), medications: sc(9), labs_vitals: sc(4), allergies: sc(6), social_history: sc(8) },
-        composite_score: composite,
-        is_eligible: eligible,
-        key_inclusion_factors: ["Primary diagnosis confirmed", "HbA1c within acceptable range (gap resolved)", "No active renal insufficiency (gap resolved)"],
-        key_exclusion_factors: eligible ? [] : ["Composite below eligibility threshold"],
-        data_gaps: []
-      },
-      a2_final: {
-        reasoning: a2FinalReasoning,
-        agrees_with_agent1: true,
-        confidence: eligible ? "high" : needsReview ? "medium" : "high",
-        score_corrections: {},
-        final_composite_score: composite,
-        final_is_eligible: eligible,
-        critical_flags: [],
-        action_type: action,
-        priority: eligible ? "medium" : needsReview ? "high" : "low",
-        recruiter_message: eligible ? "Strong candidate — recommend contacting this week to schedule consent visit." : needsReview ? "Borderline case — coordinator should review chart before any outreach." : "Patient does not qualify for this trial based on confirmed criteria.",
-        coordinator_notes: needsReview ? "Please confirm HbA1c and eGFR from most recent labs before proceeding." : null,
-        next_steps: eligible
-          ? ["Contact patient to schedule consent visit", "Confirm current medication list", "Verify baseline labs are within 30 days"]
-          : needsReview
-          ? ["Pull most recent lab panel", "Confirm exclusion criteria are absent", "Re-run assessment after chart review"]
-          : ["Document disqualification in the study record", "Notify patient if appropriate", "Flag for future trial matching"]
+      dep_pipeline: {
+        reconciliation: {
+          reasoning: reconReasoning,
+          final_score: composite,
+          final_eligible: eligible,
+          flags: needsReview ? ["labs_vitals score provisional — HbA1c and eGFR not confirmed from record"] : [],
+          data_still_needed: needsReview ? ["Most recent HbA1c (within 90 days)", "eGFR / serum creatinine"] : [],
+          dimension_scores: { diagnosis_match: sc(7), exclusion_check: sc(3), age_eligibility: sc(5), medications: sc(9), labs_vitals: sc(4), allergies: sc(6), social_history: sc(8) },
+        },
+        blind_score: {
+          independent_eligible: eligible || (!eligible && composite > 55),
+          reasoning: blindReasoning,
+          divergences,
+        },
+        pattern_match: {
+          pattern: needsReview ? "Borderline lab case — similar to 3 prior patients where coordinator approved after chart review" : eligible ? "Strong match — aligns with 5 successfully enrolled patients in this trial" : "Exclusion pattern — matches prior disqualifications on the same criterion",
+          predicted_decision: action,
+          override_risk: needsReview ? "medium" : "low",
+          override_reason: needsReview ? "Coordinators in this trial have approved borderline lab cases 60% of the time after chart review." : null,
+          similar_cases_count: needsReview ? 3 : eligible ? 5 : 2,
+        },
+        gap_resolution: {
+          gaps_resolved: needsReview ? [] : [],
+          gaps_unresolvable: needsReview ? [{ field: "hba1c", reason: "No HbA1c value found in record — cannot be inferred from other fields" }] : [],
+        },
+        timeline: {
+          timeline: eligible ? "Estimated 3–4 weeks from first contact to treatment initiation, assuming labs confirmed at baseline visit." : null,
+          milestones,
+          patient_benefit: eligible ? "Trial protocol targets the patient's confirmed primary indication. The intervention addresses a mechanism directly relevant to the patient's current treatment gap." : null,
+          risk_flags: eligible ? ["Confirm current medication list has not changed since PDF upload", "Verify no new contraindications at baseline visit"] : [],
+        },
       }
     }
   };
 };
 
 App._assessmentCard = function (r, patient, trial) {
-  const meta = App.actionMeta(r.action_type);
   const steps = r.pipeline_steps || {};
-  const a1i   = steps.a1_initial  || {};
-  const crit  = steps.critique    || {};
-  const a1ref = steps.a1_refined  || {};
-  const a2f   = steps.a2_final    || {};
+  /* Route to dep-pipeline renderer if present, otherwise legacy 4-step */
+  if (steps.dep_pipeline) return App._assessmentCardDep(r, patient, trial);
+  return App._assessmentCardLegacy(r, patient, trial);
+};
 
-  /* score grid — use final refined scores */
-  const finalScores = r.scores || {};
+/* ── Shared helpers ────────────────────────────────────────────────────────── */
+App._scoreGrid = function (scores) {
   const dimDefs = [
-    ["Diagnosis Match", finalScores.diagnosis_match],
-    ["Exclusion Check", finalScores.exclusion_check],
-    ["Age Eligibility", finalScores.age_eligibility],
-    ["Medications",     finalScores.medications],
-    ["Labs & Vitals",   finalScores.labs_vitals],
-    ["Allergies",       finalScores.allergies],
-    ["Social History",  finalScores.social_history],
+    ["Diagnosis Match", scores.diagnosis_match],
+    ["Exclusion Check", scores.exclusion_check],
+    ["Age Eligibility", scores.age_eligibility],
+    ["Medications",     scores.medications],
+    ["Labs & Vitals",   scores.labs_vitals],
+    ["Allergies",       scores.allergies],
+    ["Social History",  scores.social_history],
   ];
-  const cells = dimDefs.map(([lbl, v]) => {
+  return dimDefs.map(([lbl, v]) => {
     if (v == null) return "";
-    /* API may return 0-1 floats or 0-100 integers */
     const p = v <= 1 ? Math.round(v * 100) : Math.round(v);
     const color = p >= 75 ? "var(--green)" : p >= 50 ? "var(--amber)" : "var(--red)";
     return '<div class="score-cell">' +
@@ -408,13 +465,241 @@ App._assessmentCard = function (r, patient, trial) {
       '<div class="bar"><i style="width:' + p + '%;background:' + color + '"></i></div>' +
     '</div>';
   }).join("");
+};
 
-  /* helper: tag list */
+App._resultHeader = function (r, patient, trial) {
+  const actionMeta = App.actionMeta(r.action_type);
+  const priorityStr = (r.action_priority || "").toLowerCase();
+  const priorityCls = priorityStr === "high" ? "badge-red" : priorityStr === "low" ? "badge-gray" : "badge-blue";
+  return '<div class="result-head">' +
+    '<div>' +
+      '<div class="ph-sub" style="margin:0 0 4px">' +
+        App.esc((patient ? patient.name : "") + " · " + (trial ? trial.code + " " + trial.phase : "")) +
+      '</div>' +
+      '<div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">' +
+        '<span class="rh-score">' + (r.composite_score != null ? Math.round(r.composite_score) : "—") + '</span>' +
+        '<span class="badge ' + (r.is_eligible ? "badge-green" : "badge-red") + '">' +
+          (r.is_eligible ? App.icon("check", { size: 14 }) + "Eligible" : App.icon("x", { size: 14 }) + "Not eligible") +
+        '</span>' +
+      '</div>' +
+    '</div>' +
+    '<div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">' +
+      '<span class="badge ' + actionMeta.cls + '">' + actionMeta.label + '</span>' +
+      '<span class="badge ' + priorityCls + '">' + App.esc(priorityStr || "medium") + ' priority</span>' +
+    '</div>' +
+  '</div>';
+};
+
+App._coordDecisionBar = function (r) {
+  if (r.action_type !== "coordinator_review") return "";
+  return '<div class="coord-decision" id="coordDecision">' +
+    '<div class="cd-label">' + App.icon("user", { size: 15 }) + 'Coordinator decision required</div>' +
+    '<p class="cd-hint">The pipeline flagged this case for manual review. Make the final call:</p>' +
+    '<div class="cd-btns">' +
+      '<button class="btn btn-primary cd-accept" id="cdAccept">' + App.icon("check", { size: 16 }) + 'Accept — proceed to recruitment</button>' +
+      '<button class="btn btn-danger cd-reject" id="cdReject">' + App.icon("x", { size: 16 }) + 'Reject — disqualify patient</button>' +
+    '</div>' +
+  '</div>';
+};
+
+/* ── Reusable timeline body (used by initial render + async patch) ───────── */
+App._depTimelineBody = function (tl) {
+  tl = tl || {};
   const tagList = (arr, tone) => (arr && arr.length
-    ? arr.map(x => '<span class="badge badge-' + (tone || 'gray') + '" style="margin:2px 4px 2px 0">' + App.esc(x) + '</span>').join("")
+    ? arr.map(x => '<span class="badge badge-' + (tone || "gray") + '" style="margin:2px 4px 2px 0">' + App.esc(x) + '</span>').join("")
+    : "");
+  const milestones = tl.milestones || [];
+  const mileSteps = milestones.length
+    ? '<div style="margin-top:14px;display:flex;flex-direction:column;gap:0">' +
+        milestones.map((m, i) => {
+          const riskColor = m.risk === "high" ? "var(--red)" : m.risk === "medium" ? "var(--amber)" : "var(--green)";
+          const isLast = i === milestones.length - 1;
+          return '<div style="display:flex;gap:14px">' +
+            '<div style="display:flex;flex-direction:column;align-items:center">' +
+              '<div style="width:28px;height:28px;border-radius:50%;background:' + riskColor + ';display:flex;align-items:center;justify-content:center;color:#fff;font-size:11px;font-weight:700;flex:none">' + (m.week != null ? 'W' + m.week : i + 1) + '</div>' +
+              (!isLast ? '<div style="width:2px;flex:1;background:var(--border);margin:4px 0"></div>' : '') +
+            '</div>' +
+            '<div style="padding-bottom:' + (!isLast ? "16px" : "0") + '">' +
+              '<b style="font-size:13.5px;color:var(--ink)">' + App.esc(m.milestone || m.label || "") + '</b>' +
+              (m.risk ? '<span class="badge badge-' + (m.risk === "high" ? "red" : m.risk === "medium" ? "amber" : "green") + '" style="margin-left:8px;font-size:11px">' + m.risk + ' risk</span>' : '') +
+            '</div>' +
+          '</div>';
+        }).join("") +
+      '</div>'
+    : "";
+  const benefit = tl.patient_benefit;
+  const riskFlags = tl.risk_flags || [];
+  return (tl.timeline
+    ? '<p class="ps-text">' + App.esc(tl.timeline) + '</p>'
+    : '') +
+    mileSteps +
+    (benefit ? '<div class="ps-recruiter-msg" style="margin-top:14px">' + App.icon("heart", { size: 14 }) + App.esc(benefit) + '</div>' : "") +
+    (riskFlags.length ? '<div class="ps-label" style="margin-top:10px">Enrollment risk flags</div>' + tagList(riskFlags, "amber") : "");
+};
+
+/* ── Dependency pipeline renderer (6-agent) ──────────────────────────────── */
+App._assessmentCardDep = function (r, patient, trial) {
+  const dep   = (r.pipeline_steps || {}).dep_pipeline || {};
+  const recon = dep.reconciliation || {};
+  const blind = dep.blind_score    || {};
+  const mem   = dep.pattern_match  || {};
+  const tl    = dep.timeline       || {};
+  const gaps  = dep.gap_resolution || {};
+
+  const tagList = (arr, tone) => (arr && arr.length
+    ? arr.map(x => '<span class="badge badge-' + (tone || "gray") + '" style="margin:2px 4px 2px 0">' + App.esc(x) + '</span>').join("")
     : "");
 
-  /* helper: score-delta chips shown in critique */
+  const agentBlock = (icon, title, subtitle, accent, body) =>
+    '<div class="pipeline-step" style="--accent:' + accent + '">' +
+      '<div class="ps-header">' +
+        '<div class="ps-num" style="background:' + accent + ';display:flex;align-items:center;justify-content:center;padding:0">' + App.icon(icon, { size: 13, sw: 2 }) + '</div>' +
+        '<div class="ps-title">' + title +
+          (subtitle ? '<span class="ps-sub">' + App.esc(subtitle) + '</span>' : '') +
+        '</div>' +
+      '</div>' +
+      '<div class="ps-body">' + body + '</div>' +
+    '</div>';
+
+  /* ── Reconciliation ── */
+  const reconFlags = (recon.flags && recon.flags.length)
+    ? '<div class="ps-label" style="margin-top:10px;color:var(--amber)">Unresolved flags</div>' + tagList(recon.flags, "amber")
+    : "";
+  const reconNeeded = (recon.data_still_needed && recon.data_still_needed.length)
+    ? '<div class="ps-label" style="margin-top:10px">Data that would change outcome</div>' + tagList(recon.data_still_needed, "blue")
+    : "";
+  const reconBody =
+    '<p class="ps-text">' + App.esc(recon.reasoning || r.reasoning || "—") + '</p>' +
+    reconFlags + reconNeeded;
+
+  /* ── Evidence score bars (dimension breakdown) ── */
+  const dimScores = recon.dimension_scores || r.scores || {};
+  const WEIGHTS = { diagnosis_match: 30, exclusion_check: 25, age_eligibility: 15, medications: 10, labs_vitals: 10, allergies: 5, social_history: 5 };
+  const dimNames = { diagnosis_match: "Diagnosis Match", exclusion_check: "Exclusion Check", age_eligibility: "Age Eligibility", medications: "Medications", labs_vitals: "Labs & Vitals", allergies: "Allergies", social_history: "Social History" };
+  const dimRows = Object.entries(WEIGHTS).map(([key, w]) => {
+    const v = dimScores[key];
+    if (v == null) return "";
+    const p = v <= 1 ? Math.round(v * 100) : Math.round(v);
+    const color = p >= 75 ? "var(--green)" : p >= 50 ? "var(--amber)" : "var(--red)";
+    return '<div style="display:grid;grid-template-columns:140px 1fr 36px;align-items:center;gap:10px;margin-bottom:8px">' +
+      '<div style="font-size:13px;color:var(--ink-2)">' + dimNames[key] + ' <span class="muted" style="font-size:11px">(' + w + '%)</span></div>' +
+      '<div class="bar" style="height:7px"><i style="width:' + p + '%;background:' + color + '"></i></div>' +
+      '<div style="font-size:13px;font-weight:700;color:' + color + ';text-align:right">' + p + '</div>' +
+    '</div>';
+  }).join("");
+  const evidenceBody = '<div style="margin-top:4px">' + dimRows + '</div>';
+
+  /* ── Blind assessor ── */
+  const blindElig = blind.independent_eligible;
+  const blindBadge = blindElig != null
+    ? '<span class="badge ' + (blindElig ? "badge-green" : "badge-red") + '" style="margin-bottom:8px">' +
+        (blindElig ? App.icon("check", { size: 13 }) + "Independently eligible" : App.icon("x", { size: 13 }) + "Independently not eligible") +
+      '</span>'
+    : "";
+  const divRows = (blind.divergences && blind.divergences.length)
+    ? blind.divergences.map(d => {
+        const blindP = d.blind <= 1 ? Math.round(d.blind * 100) : Math.round(d.blind);
+        const compP  = d.composite <= 1 ? Math.round(d.composite * 100) : Math.round(d.composite);
+        const delta  = blindP - compP;
+        const sign   = delta >= 0 ? "+" : "";
+        return '<div style="background:var(--amber-bg,#fff8e6);border-left:3px solid var(--amber);padding:10px 12px;border-radius:0 8px 8px 0;margin-bottom:8px">' +
+          '<div style="display:flex;align-items:center;gap:8px;margin-bottom:4px">' +
+            '<b style="font-size:13.5px">' + App.esc(dimNames[d.dimension] || d.dimension) + '</b>' +
+            '<span class="badge badge-amber" style="font-size:11px">blind ' + blindP + ' vs evidence ' + compP + ' (' + sign + delta + ')</span>' +
+          '</div>' +
+          '<p style="font-size:13px;color:var(--ink-2);margin:0;line-height:1.6">' + App.esc(d.explanation || "") + '</p>' +
+        '</div>';
+      }).join("")
+    : '<p style="font-size:13px;color:var(--muted);margin:0">No significant divergence between blind and evidence assessments.</p>';
+  const blindBody =
+    blindBadge +
+    '<p class="ps-text">' + App.esc(blind.reasoning || "—") + '</p>' +
+    (blind.divergences && blind.divergences.length ? '<div class="ps-label" style="margin-top:10px">Score divergences (&gt;15 pts)</div>' : "") +
+    divRows;
+
+  /* ── Recruiter memory ── */
+  const overrideRisk = (mem.override_risk || r.override_risk || "").toLowerCase();
+  const riskCls = overrideRisk === "high" ? "badge-red" : overrideRisk === "medium" ? "badge-amber" : "badge-gray";
+  const memBody =
+    '<div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:10px">' +
+      (overrideRisk ? '<span class="badge ' + riskCls + '">' + App.esc(overrideRisk) + ' override risk</span>' : "") +
+      (mem.similar_cases_count != null ? '<span class="badge badge-blue">' + mem.similar_cases_count + ' similar past cases</span>' : "") +
+    '</div>' +
+    '<p class="ps-text">' + App.esc(mem.pattern || r.recruiter_pattern || "—") + '</p>' +
+    (mem.override_reason ? '<div class="ps-coord-notes" style="margin-top:8px">' + App.icon("info", { size: 14 }) + App.esc(mem.override_reason) + '</div>' : "");
+
+  /* ── Gap resolution — always shown ── */
+  const hasResolvedGaps = gaps.gaps_resolved && gaps.gaps_resolved.length;
+  const hasUnresolvable = gaps.gaps_unresolvable && gaps.gaps_unresolvable.length;
+  const gapBody =
+    (hasResolvedGaps
+      ? '<div class="ps-label">Resolved gaps</div>' + tagList(gaps.gaps_resolved, "green")
+      : "") +
+    (hasUnresolvable
+      ? '<div class="ps-label" style="margin-top:8px;color:var(--red)">Unresolvable — coordinator must supply</div>' +
+        gaps.gaps_unresolvable.map(g =>
+          '<div style="display:flex;align-items:flex-start;gap:8px;margin-bottom:6px">' +
+            '<span class="badge badge-red" style="flex:none">' + App.esc(g.field || g) + '</span>' +
+            (g.reason ? '<span style="font-size:13px;color:var(--ink-2)">' + App.esc(g.reason) + '</span>' : '') +
+          '</div>'
+        ).join("")
+      : "") +
+    (!hasResolvedGaps && !hasUnresolvable
+      ? '<p style="font-size:13px;color:var(--muted);margin:0">No data gaps — all required fields resolved from the patient record.</p>'
+      : "");
+
+  /* ── Enrollment timeline (only for non-disqualified patients) ── */
+  const isDisqualified = r.action_type === "disqualified" || r.action_type === "ActionType.DISQUALIFIED";
+  const tlData = { ...(tl || {}), timeline: tl.timeline || r.timeline, milestones: tl.milestones || r.milestones, patient_benefit: tl.patient_benefit || r.patient_benefit, risk_flags: tl.risk_flags || r.risk_flags };
+  const tlBlock = isDisqualified ? "" : (
+    '<div class="pipeline-connector"></div>' +
+    agentBlock("calendar", "Enrollment Timeline", "milestones · patient benefit", "var(--green)",
+      '<div class="dep-timeline-slot">' + App._depTimelineBody(tlData) + '</div>')
+  );
+
+  /* ── Coordinator notes ── */
+  const coordNote = r.coordinator_notes
+    ? '<div class="ps-coord-notes" style="margin-top:0">' + App.icon("clipboard", { size: 14 }) + '<b>Coordinator notes: </b>' + App.esc(r.coordinator_notes) + '</div>'
+    : "";
+
+  return '<div class="card"><div class="card-pad">' +
+    App._resultHeader(r, patient, trial) +
+    '<div class="score-grid" style="margin-bottom:22px">' + App._scoreGrid(r.scores || {}) + '</div>' +
+    '<div class="pipeline-label">' + App.icon("sparkle", { size: 14 }) + '6-Agent Dependency Pipeline</div>' +
+
+    '<div class="pipeline-connector pipeline-connector-retrieval">' + App.icon("search", { size: 12 }) + 'gap resolution</div>' +
+    agentBlock("lightbulb", "Gap Resolution", "inferred or flagged missing data", "var(--red)", gapBody) + 
+
+    agentBlock("microscope", "Evidence Assessment",        "weighted dimension scoring",       "var(--indigo-400,#7C84F4)", evidenceBody) +
+    '<div class="pipeline-connector"></div>' +
+
+    agentBlock("eye",        "Blind Assessment",           "independent — no prior scores",   "var(--amber)", blindBody) +
+    '<div class="pipeline-connector"></div>' +
+
+    agentBlock("scale",      "Reconciliation",             "final eligibility decision",       "var(--indigo-600)", reconBody) +
+    '<div class="pipeline-connector"></div>' +
+
+    agentBlock("users",      "Recruiter Memory",           "pattern match · override risk",   "var(--violet,#7C3AED)", memBody)  +
+
+    tlBlock +
+
+    coordNote +
+    App._coordDecisionBar(r) +
+  '</div></div>';
+};
+
+/* ── Legacy 4-step renderer (old pipeline fallback) ──────────────────────── */
+App._assessmentCardLegacy = function (r, patient, trial) {
+  const steps = r.pipeline_steps || {};
+  const a1i  = steps.a1_initial || {};
+  const crit = steps.critique   || {};
+  const a1ref = steps.a1_refined || {};
+  const a2f  = steps.a2_final   || {};
+
+  const tagList = (arr, tone) => (arr && arr.length
+    ? arr.map(x => '<span class="badge badge-' + (tone || "gray") + '" style="margin:2px 4px 2px 0">' + App.esc(x) + '</span>').join("")
+    : "");
+
   const correctionChips = corrs => {
     if (!corrs || !Object.keys(corrs).length) return "";
     return '<div style="margin-top:10px;display:flex;flex-wrap:wrap;gap:6px">' +
@@ -422,18 +707,15 @@ App._assessmentCard = function (r, patient, trial) {
         const delta = (v.corrected_score || 0) - (v.agent1_score || 0);
         const sign = delta >= 0 ? "+" : "";
         const cls = delta >= 0 ? "badge-green" : "badge-red";
-        return '<span class="badge ' + cls + '">' + App.esc(k.replace(/_/g," ")) + ' ' + sign + delta + '</span>';
-      }).join("") +
-    '</div>';
+        return '<span class="badge ' + cls + '">' + App.esc(k.replace(/_/g, " ")) + ' ' + sign + delta + '</span>';
+      }).join("") + '</div>';
   };
 
-  /* helper: next-steps list */
   const stepsList = arr => (arr && arr.length
     ? '<ol style="margin:8px 0 0 16px;padding:0;font-size:13.5px;color:var(--ink-2);line-height:1.7">' +
         arr.map(s => '<li>' + App.esc(s) + '</li>').join("") + '</ol>'
     : "");
 
-  /* pipeline step blocks */
   const agentStep = (num, icon, title, subtitle, body, accent) =>
     '<div class="pipeline-step" style="--accent:' + accent + '">' +
       '<div class="ps-header">' +
@@ -445,98 +727,44 @@ App._assessmentCard = function (r, patient, trial) {
       '<div class="ps-body">' + body + '</div>' +
     '</div>';
 
-  /* Step 1 — Agent 1 Initial */
   const s1Body =
     '<p class="ps-text">' + App.esc(a1i.reasoning || "—") + '</p>' +
-    (a1i.key_inclusion_factors && a1i.key_inclusion_factors.length
-      ? '<div class="ps-label">Inclusion signals</div>' + tagList(a1i.key_inclusion_factors, "green") : "") +
-    (a1i.data_gaps && a1i.data_gaps.length
-      ? '<div class="ps-label" style="margin-top:8px">Data gaps identified</div>' + tagList(a1i.data_gaps, "amber") : "");
+    (a1i.key_inclusion_factors && a1i.key_inclusion_factors.length ? '<div class="ps-label">Inclusion signals</div>' + tagList(a1i.key_inclusion_factors, "green") : "") +
+    (a1i.data_gaps && a1i.data_gaps.length ? '<div class="ps-label" style="margin-top:8px">Data gaps identified</div>' + tagList(a1i.data_gaps, "amber") : "");
 
-  /* Step 2 — Agent 2 Critique */
   const critFlags = crit.critical_flags && crit.critical_flags.length
     ? '<div class="ps-label" style="margin-top:8px;color:var(--red)">Critical flags</div>' + tagList(crit.critical_flags, "red") : "";
   const s2Body =
     '<p class="ps-text">' + App.esc(crit.reasoning || "—") + '</p>' +
     correctionChips(crit.score_corrections) +
-    (crit.data_gaps && crit.data_gaps.length
-      ? '<div class="ps-label" style="margin-top:8px">Gaps to retrieve</div>' + tagList(crit.data_gaps, "amber") : "") +
+    (crit.data_gaps && crit.data_gaps.length ? '<div class="ps-label" style="margin-top:8px">Gaps to retrieve</div>' + tagList(crit.data_gaps, "amber") : "") +
     critFlags;
 
-  /* Step 3 — Agent 1 Refined */
   const s3Body =
     '<p class="ps-text">' + App.esc(a1ref.reasoning || "—") + '</p>' +
-    (a1ref.key_inclusion_factors && a1ref.key_inclusion_factors.length
-      ? '<div class="ps-label">Updated inclusion signals</div>' + tagList(a1ref.key_inclusion_factors, "green") : "") +
-    (a1ref.data_gaps && a1ref.data_gaps.length
-      ? '<div class="ps-label" style="margin-top:8px">Remaining gaps</div>' + tagList(a1ref.data_gaps, "amber") : "");
+    (a1ref.key_inclusion_factors && a1ref.key_inclusion_factors.length ? '<div class="ps-label">Updated inclusion signals</div>' + tagList(a1ref.key_inclusion_factors, "green") : "") +
+    (a1ref.data_gaps && a1ref.data_gaps.length ? '<div class="ps-label" style="margin-top:8px">Remaining gaps</div>' + tagList(a1ref.data_gaps, "amber") : "");
 
-  /* Step 4 — Agent 2 Final + Recommended Action */
-  const confBadge = a2f.confidence
-    ? '<span class="badge badge-blue" style="margin-left:8px">' + App.esc(a2f.confidence) + ' confidence</span>' : "";
-  const recruiterMsg = a2f.recruiter_message
-    ? '<div class="ps-recruiter-msg">' + App.icon("send", { size: 14 }) + App.esc(a2f.recruiter_message) + '</div>' : "";
-  const coordNotes = (r.coordinator_notes || a2f.coordinator_notes)
-    ? '<div class="ps-coord-notes">' + App.icon("clipboard", { size: 14 }) + '<b>Coordinator notes: </b>' + App.esc(r.coordinator_notes || a2f.coordinator_notes) + '</div>' : "";
+  const confBadge = a2f.confidence ? '<span class="badge badge-blue" style="margin-left:8px">' + App.esc(a2f.confidence) + ' confidence</span>' : "";
   const s4Body =
     '<p class="ps-text">' + App.esc(a2f.reasoning || "—") + '</p>' +
     correctionChips(a2f.score_corrections) +
-    recruiterMsg + coordNotes +
-    (a2f.next_steps && a2f.next_steps.length
-      ? '<div class="ps-label" style="margin-top:10px">Recommended next steps</div>' + stepsList(a2f.next_steps) : "");
-
-  const actionMeta = App.actionMeta(r.action_type);
-  const priorityStr = (r.action_priority || a2f.priority || "").toLowerCase();
-  const priorityCls = priorityStr === "high" ? "badge-red" : priorityStr === "low" ? "badge-gray" : "badge-blue";
+    (a2f.recruiter_message ? '<div class="ps-recruiter-msg">' + App.icon("send", { size: 14 }) + App.esc(a2f.recruiter_message) + '</div>' : "") +
+    ((r.coordinator_notes || a2f.coordinator_notes) ? '<div class="ps-coord-notes">' + App.icon("clipboard", { size: 14 }) + '<b>Coordinator notes: </b>' + App.esc(r.coordinator_notes || a2f.coordinator_notes) + '</div>' : "") +
+    (a2f.next_steps && a2f.next_steps.length ? '<div class="ps-label" style="margin-top:10px">Recommended next steps</div>' + stepsList(a2f.next_steps) : "");
 
   return '<div class="card"><div class="card-pad">' +
-
-    /* header: patient · trial, composite score, eligibility badge, action badge */
-    '<div class="result-head">' +
-      '<div>' +
-        '<div class="ph-sub" style="margin:0 0 4px">' +
-          App.esc((patient ? patient.name : "") + " · " + (trial ? trial.code + " " + trial.phase : "")) +
-        '</div>' +
-        '<div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">' +
-          '<span class="rh-score">' + (r.composite_score != null ? Math.round(r.composite_score) : "—") + '</span>' +
-          '<span class="badge ' + (r.is_eligible ? "badge-green" : "badge-red") + '">' +
-            (r.is_eligible ? App.icon("check", { size: 14 }) + "Eligible" : App.icon("x", { size: 14 }) + "Not eligible") +
-          '</span>' +
-        '</div>' +
-      '</div>' +
-      '<div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">' +
-        '<span class="badge ' + actionMeta.cls + '">' + actionMeta.label + '</span>' +
-        '<span class="badge ' + priorityCls + '">' + App.esc(priorityStr || "medium") + ' priority</span>' +
-      '</div>' +
-    '</div>' +
-
-    /* score grid */
-    '<div class="score-grid" style="margin-bottom:22px">' + cells + '</div>' +
-
-    /* pipeline step connector label */
+    App._resultHeader(r, patient, trial) +
+    '<div class="score-grid" style="margin-bottom:22px">' + App._scoreGrid(r.scores || {}) + '</div>' +
     '<div class="pipeline-label">' + App.icon("sparkle", { size: 14 }) + '2-Agent Pipeline · 4 steps</div>' +
-
-    /* steps */
-    agentStep(1, "microscope", "Agent 1 — Initial Assessment", "top-K retrieval · focused context",   s1Body, "var(--indigo-600)") +
+    agentStep(1, "microscope", "Agent 1 — Initial Assessment", "top-K retrieval · focused context", s1Body, "var(--indigo-600)") +
     '<div class="pipeline-connector"></div>' +
-    agentStep(2, "scale",      "Agent 2 — Critique",           "identifies data gaps",                 s2Body, "var(--amber)") +
+    agentStep(2, "scale", "Agent 2 — Critique", "identifies data gaps", s2Body, "var(--amber)") +
     '<div class="pipeline-connector pipeline-connector-retrieval">' + App.icon("search", { size: 12 }) + 'gap-filling retrieval</div>' +
-    agentStep(3, "microscope", "Agent 1 — Refinement",         "gap-filling context applied",          s3Body, "var(--indigo-600)") +
+    agentStep(3, "microscope", "Agent 1 — Refinement", "gap-filling context applied", s3Body, "var(--indigo-600)") +
     '<div class="pipeline-connector"></div>' +
-    agentStep(4, "flag",       "Agent 2 — Final Verdict" + confBadge, "recommended action", s4Body, "var(--green)") +
-
-    /* coordinator decision bar — only for coordinator_review */
-    (r.action_type === "coordinator_review"
-      ? '<div class="coord-decision" id="coordDecision">' +
-          '<div class="cd-label">' + App.icon("user", { size: 15 }) + 'Coordinator decision required</div>' +
-          '<p class="cd-hint">The pipeline flagged this case for manual review. Make the final call:</p>' +
-          '<div class="cd-btns">' +
-            '<button class="btn btn-primary cd-accept" id="cdAccept">' + App.icon("check", { size: 16 }) + 'Accept — proceed to recruitment</button>' +
-            '<button class="btn btn-danger cd-reject" id="cdReject">' + App.icon("x", { size: 16 }) + 'Reject — disqualify patient</button>' +
-          '</div>' +
-        '</div>'
-      : '') +
-
+    agentStep(4, "flag", "Agent 2 — Final Verdict" + confBadge, "recommended action", s4Body, "var(--green)") +
+    App._coordDecisionBar(r) +
   '</div></div>';
 };
 

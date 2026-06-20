@@ -188,9 +188,10 @@ def assess_patient(
     trial_id: str,
     patient_id: int,
     force_rerun: bool = False,
+    include_timeline: bool = True,
     db: Session = Depends(get_db),
 ):
-    """Run the 2-agent pipeline for a patient against a trial."""
+    """Run the eligibility pipeline for a patient against a trial."""
     trial = db.query(models.ClinicalTrial).filter_by(trial_id=trial_id).first()
     if not trial:
         raise HTTPException(status_code=404, detail="Trial not found")
@@ -199,7 +200,11 @@ def assess_patient(
     if not open_:
         raise HTTPException(status_code=409, detail=f"Recruitment is closed. {reason}")
 
-    assessment, pipeline_steps = run_pipeline(db, patient_id, trial.id, force_rerun=force_rerun)
+    assessment, pipeline_steps = run_pipeline(
+        db, patient_id, trial.id,
+        force_rerun=force_rerun,
+        include_timeline=include_timeline,
+    )
 
     return {
         "assessment_id": assessment.id,
@@ -222,6 +227,40 @@ def assess_patient(
         },
         "pipeline_steps": pipeline_steps,
     }
+
+
+@router.post("/{trial_id}/assess/{patient_id}/timeline")
+def assess_timeline(
+    trial_id: str,
+    patient_id: int,
+    db: Session = Depends(get_db),
+):
+    """Run only the timeline agent against an existing dep-pipeline run."""
+    from app.agents.pipeline import USE_DEPENDENCY_PIPELINE
+    from app.agents.dep_orchestrator import DependencyOrchestrator
+
+    if not USE_DEPENDENCY_PIPELINE:
+        raise HTTPException(status_code=400, detail="Dependency pipeline not enabled")
+
+    trial = db.query(models.ClinicalTrial).filter_by(trial_id=trial_id).first()
+    if not trial:
+        raise HTTPException(status_code=404, detail="Trial not found")
+
+    assessment = (
+        db.query(models.EligibilityAssessment)
+        .filter_by(patient_id=patient_id, trial_id=trial.id)
+        .first()
+    )
+    if not assessment:
+        raise HTTPException(status_code=404, detail="No existing assessment — run assess first")
+
+    stored = assessment.agent1_structured_data or {}
+    run_id = stored.get("run_id")
+    if not run_id:
+        raise HTTPException(status_code=400, detail="No run_id found — re-run assessment with force_rerun=true")
+
+    timeline = DependencyOrchestrator(db).run_timeline(patient_id, trial.id, run_id)
+    return {"timeline": timeline}
 
 
 @router.get("/{trial_id}/assessments")
