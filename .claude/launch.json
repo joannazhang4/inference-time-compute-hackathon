@@ -5,7 +5,8 @@
       "name": "recruiter-api",
       "runtimeExecutable": "python3",
       "runtimeArgs": ["-m", "uvicorn", "app.main:app", "--host", "0.0.0.0", "--reload"],
-      "port": 8000
+      "port": 8000,
+      "autoPort": false
     }
   ]
 }

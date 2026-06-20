@@ -64,9 +64,21 @@ Eligibility rule: is_eligible = true ONLY if composite >= 60 AND exclusion_check
 
 def run(patient_summary: dict, trial: dict) -> dict[str, Any]:
     """Run Agent 1 and return the parsed JSON result."""
+    # Pull raw sections out before serialising the summary so they don't
+    # inflate the structured JSON — they're appended separately as plain text.
+    raw_sections: dict = patient_summary.pop("raw_sections", {}) or {}
+
+    raw_sections_block = ""
+    if raw_sections:
+        lines = ["RAW CLINICAL SECTIONS (from PDF chunking — use to fill gaps in the structured summary):"]
+        for heading, body in raw_sections.items():
+            lines.append(f"\n[{heading}]\n{body[:800]}")  # cap per section to stay within context
+        raw_sections_block = "\n".join(lines)
+
     user_message = (
         f"PATIENT SUMMARY:\n{json.dumps(patient_summary, indent=2)}\n\n"
         f"CLINICAL TRIAL CRITERIA:\n{json.dumps(trial, indent=2)}"
+        + (f"\n\n{raw_sections_block}" if raw_sections_block else "")
     )
 
     result = llm_client.call(SYSTEM_PROMPT, user_message, max_tokens=1500)

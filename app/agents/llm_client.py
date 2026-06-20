@@ -79,7 +79,11 @@ def _call_anthropic(system_prompt: str, user_message: str, max_tokens: int) -> d
     response = client.messages.create(
         model=_CLAUDE_MODEL,
         max_tokens=max_tokens,
-        system=system_prompt,
+        system=[{
+            "type": "text",
+            "text": system_prompt,
+            "cache_control": {"type": "ephemeral"}
+        }],
         messages=[{"role": "user", "content": user_message}],
     )
 

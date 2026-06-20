@@ -461,6 +461,7 @@ def _seed_example_trials(db):
             "description": "Evaluating a novel ACE inhibitor for patients with treatment-resistant hypertension.",
             "phase": "Phase III",
             "sponsor": "CardioResearch Inc.",
+            "recruitment_deadline": datetime(2027, 3, 31),
             "min_age": 40,
             "max_age": 75,
             "gender_requirement": "any",
@@ -478,6 +479,7 @@ def _seed_example_trials(db):
             "description": "Assessing a combination GLP-1 agonist for poorly controlled Type 2 Diabetes (A1C 7–11%).",
             "phase": "Phase II",
             "sponsor": "DiabetesCure Labs",
+            "recruitment_deadline": datetime(2026, 12, 15),
             "min_age": 30,
             "max_age": 70,
             "gender_requirement": "any",
@@ -495,6 +497,7 @@ def _seed_example_trials(db):
             "description": "Long-term omega-3 supplementation for CAD patients post-CABG or stent placement.",
             "phase": "Phase III",
             "sponsor": "HeartWell Foundation",
+            "recruitment_deadline": datetime(2027, 9, 1),
             "min_age": 45,
             "max_age": 80,
             "gender_requirement": "any",
@@ -512,6 +515,7 @@ def _seed_example_trials(db):
             "description": "Evaluating a neuroprotective agent administered within 24h of severe TBI.",
             "phase": "Phase II",
             "sponsor": "NeuroShield Research",
+            "recruitment_deadline": datetime(2026, 10, 1),
             "min_age": 18,
             "max_age": 65,
             "gender_requirement": "any",
@@ -529,6 +533,7 @@ def _seed_example_trials(db):
             "description": "Safety and efficacy of IL-17 inhibition in PsA patients with complex comorbidities.",
             "phase": "Phase II",
             "sponsor": "ImmunoBridge Therapeutics",
+            "recruitment_deadline": datetime(2027, 6, 30),
             "min_age": 25,
             "max_age": 70,
             "gender_requirement": "any",
@@ -542,8 +547,21 @@ def _seed_example_trials(db):
         },
     ]
 
+    deadlines = {
+        "NCT-HTN-001":  datetime(2027, 3, 31),
+        "NCT-DM2-007":  datetime(2026, 12, 15),
+        "NCT-CAD-012":  datetime(2027, 9, 1),
+        "NCT-TRAUMA-003": datetime(2026, 10, 1),
+        "NCT-PSOA-019": datetime(2027, 6, 30),
+    }
+
     for ex in examples:
-        if not db.query(models.ClinicalTrial).filter_by(trial_id=ex["trial_id"]).first():
+        existing = db.query(models.ClinicalTrial).filter_by(trial_id=ex["trial_id"]).first()
+        if existing:
+            # Backfill deadline on already-seeded trials
+            if existing.recruitment_deadline is None:
+                existing.recruitment_deadline = deadlines[ex["trial_id"]]
+        else:
             db.add(models.ClinicalTrial(**ex))
     db.commit()
 

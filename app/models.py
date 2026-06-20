@@ -70,6 +70,8 @@ class Patient(Base):
     # Raw extracted text from the source PDF (audit trail)
     raw_pdf_text = Column(Text)
     source_pdf_filename = Column(String(255))
+    # Section-keyed dict produced by Docling chunking; used by agents for richer context
+    raw_sections = Column(JSON)
 
     created_at = Column(DateTime, default=datetime.utcnow)
     updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
@@ -212,6 +214,10 @@ class ClinicalTrial(Base):
     sponsor = Column(String(200))
     status = Column(String(50), default="recruiting")
 
+    # Recruitment window — None means open-ended.
+    # Ignored when the trial has TrialPhase rows (each phase has its own deadline).
+    recruitment_deadline = Column(DateTime, nullable=True)
+
     # Structured eligibility criteria
     min_age = Column(Integer)
     max_age = Column(Integer)
@@ -228,6 +234,24 @@ class ClinicalTrial(Base):
     updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
 
     assessments = relationship("EligibilityAssessment", back_populates="trial", cascade="all, delete-orphan")
+    phases = relationship("TrialPhase", back_populates="trial", cascade="all, delete-orphan", order_by="TrialPhase.phase_number")
+
+
+class TrialPhase(Base):
+    """One recruitment phase within a multi-phase trial, each with its own deadline."""
+
+    __tablename__ = "trial_phases"
+    __table_args__ = (UniqueConstraint("trial_id", "phase_number", name="uq_trial_phase_number"),)
+
+    id = Column(Integer, primary_key=True, index=True)
+    trial_id = Column(Integer, ForeignKey("clinical_trials.id", ondelete="CASCADE"), nullable=False)
+    phase_number = Column(Integer, nullable=False)   # 1, 2, 3 …
+    phase_name = Column(String(100), nullable=False) # e.g. "Phase 1a", "Dose Escalation"
+    recruitment_deadline = Column(DateTime, nullable=False)
+    notes = Column(Text)
+    created_at = Column(DateTime, default=datetime.utcnow)
+
+    trial = relationship("ClinicalTrial", back_populates="phases")
 
 
 # ---------------------------------------------------------------------------

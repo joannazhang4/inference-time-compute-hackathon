@@ -196,40 +196,36 @@
 
   <!-- ══════════════════════ TRIALS TAB ══════════════════════ -->
   <div class="tab" id="tab-trials">
-    <div class="row">
-      <div class="col">
-        <div class="section-header">
-          <h2>Clinical Trials</h2>
-          <div class="flex">
-            <button class="btn btn-secondary btn-sm" onclick="seedTrials()" id="seed-btn">Seed Example Trials</button>
-            <button class="btn btn-secondary btn-sm" onclick="loadTrials()">↻ Refresh</button>
-          </div>
-        </div>
-        <div class="card">
-          <div id="trials-table"><div class="empty">Loading…</div></div>
-        </div>
-      </div>
-      <div class="col" style="max-width:340px">
-        <h2>Add Trial</h2>
-        <div class="card">
-          <div class="form-row single mb"><label>Trial ID</label><input type="text" id="t-id" placeholder="NCT-XYZ-001"></div>
-          <div class="form-row single mb"><label>Title</label><input type="text" id="t-title" placeholder="Trial name"></div>
-          <div class="form-row">
-            <div><label>Phase</label><select id="t-phase"><option>Phase I</option><option>Phase II</option><option selected>Phase III</option><option>Phase IV</option></select></div>
-            <div><label>Gender</label><select id="t-gender"><option value="any">Any</option><option value="male">Male</option><option value="female">Female</option></select></div>
-          </div>
-          <div class="form-row">
-            <div><label>Min Age</label><input type="number" id="t-min-age" value="18"></div>
-            <div><label>Max Age</label><input type="number" id="t-max-age" value="80"></div>
-          </div>
-          <div class="form-row single mb"><label>Required Diagnoses (comma-separated)</label><input type="text" id="t-req-dx" placeholder="e.g. Hypertension, HTN"></div>
-          <div class="form-row single mb"><label>Excluded Diagnoses (comma-separated)</label><input type="text" id="t-exc-dx" placeholder="e.g. ESRD, Dialysis"></div>
-          <div class="form-row single mb"><label>Excluded Medications (comma-separated)</label><input type="text" id="t-exc-meds" placeholder="e.g. Warfarin"></div>
-          <div class="form-row single mb"><label>Additional Criteria</label><textarea id="t-extra" rows="2" placeholder="Free-text criteria for AI to reason over"></textarea></div>
-          <button class="btn btn-primary" style="width:100%" onclick="createTrial()">Create Trial</button>
-        </div>
+    <div class="section-header">
+      <h2>Clinical Trials</h2>
+      <div class="flex">
+        <button class="btn btn-secondary btn-sm" onclick="seedTrials()" id="seed-btn">Seed Example Trials</button>
+        <button class="btn btn-secondary btn-sm" onclick="loadTrials()">↻ Refresh</button>
       </div>
     </div>
+    <div class="card mb">
+      <div id="trials-table"><div class="empty">Loading…</div></div>
+    </div>
+    <details>
+      <summary style="cursor:pointer;font-size:14px;font-weight:600;color:var(--primary);margin-bottom:12px;user-select:none">+ Add Trial</summary>
+      <div class="card" style="max-width:600px;margin-top:8px">
+        <div class="form-row single mb"><label>Trial ID</label><input type="text" id="t-id" placeholder="NCT-XYZ-001"></div>
+        <div class="form-row single mb"><label>Title</label><input type="text" id="t-title" placeholder="Trial name"></div>
+        <div class="form-row">
+          <div><label>Phase</label><select id="t-phase"><option>Phase I</option><option>Phase II</option><option selected>Phase III</option><option>Phase IV</option></select></div>
+          <div><label>Gender</label><select id="t-gender"><option value="any">Any</option><option value="male">Male</option><option value="female">Female</option></select></div>
+        </div>
+        <div class="form-row">
+          <div><label>Min Age</label><input type="number" id="t-min-age" value="18"></div>
+          <div><label>Max Age</label><input type="number" id="t-max-age" value="80"></div>
+        </div>
+        <div class="form-row single mb"><label>Required Diagnoses (comma-separated)</label><input type="text" id="t-req-dx" placeholder="e.g. Hypertension, HTN"></div>
+        <div class="form-row single mb"><label>Excluded Diagnoses (comma-separated)</label><input type="text" id="t-exc-dx" placeholder="e.g. ESRD, Dialysis"></div>
+        <div class="form-row single mb"><label>Excluded Medications (comma-separated)</label><input type="text" id="t-exc-meds" placeholder="e.g. Warfarin"></div>
+        <div class="form-row single mb"><label>Additional Criteria</label><textarea id="t-extra" rows="2" placeholder="Free-text criteria for AI to reason over"></textarea></div>
+        <button class="btn btn-primary" style="width:100%" onclick="createTrial()">Create Trial</button>
+      </div>
+    </details>
   </div>
 
   <!-- ══════════════════════ ASSESS TAB ══════════════════════ -->
@@ -420,14 +416,28 @@ async function loadTrials() {
   try {
     const trials = await api('/trials/');
     if (!trials.length) { tbody.innerHTML = '<div class="empty">No trials. Click "Seed Example Trials" to add some.</div>'; return; }
+    const sorted = [...trials].sort((a, b) => {
+      if (!a.recruitment_deadline && !b.recruitment_deadline) return 0;
+      if (!a.recruitment_deadline) return 1;
+      if (!b.recruitment_deadline) return -1;
+      return new Date(a.recruitment_deadline) - new Date(b.recruitment_deadline);
+    });
+    const fmtDeadline = iso => {
+      if (!iso) return '<span style="color:var(--muted)">—</span>';
+      const d = new Date(iso);
+      const daysLeft = Math.ceil((d - Date.now()) / 86400000);
+      const label = d.toLocaleDateString('en-US', { year:'numeric', month:'short', day:'numeric' });
+      const urgency = daysLeft <= 60 ? 'badge-red' : daysLeft <= 180 ? 'badge-yellow' : 'badge-green';
+      return `<span class="badge ${urgency}">${label}</span><div style="font-size:11px;color:var(--muted);margin-top:2px">${daysLeft}d left</div>`;
+    };
     tbody.innerHTML = `<table>
-      <thead><tr><th>ID</th><th>Phase</th><th>Title</th><th>Status</th><th>Assessments</th></tr></thead>
-      <tbody>${trials.map(t=>`<tr>
+      <thead><tr><th>ID</th><th>Phase</th><th>Title</th><th>Status</th><th>Recruitment Deadline</th></tr></thead>
+      <tbody>${sorted.map(t=>`<tr>
         <td style="font-family:monospace;font-size:11px">${t.trial_id}</td>
         <td><span class="badge badge-blue">${t.phase||'—'}</span></td>
         <td><strong>${t.title}</strong></td>
         <td><span class="badge ${t.status==='recruiting'?'badge-green':'badge-gray'}">${t.status}</span></td>
-        <td>${t.assessments_count ?? '—'}</td>
+        <td>${fmtDeadline(t.recruitment_deadline)}</td>
       </tr>`).join('')}</tbody></table>`;
   } catch(e) { tbody.innerHTML = `<div class="empty" style="color:var(--red)">${e.message}</div>`; }
 }

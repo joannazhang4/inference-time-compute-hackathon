@@ -10,9 +10,16 @@ from app.services.pdf_extractor import extract_text_from_pdf, parse_patient_data
 
 
 def upsert_patient_from_pdf(db: Session, pdf_path: str) -> models.Patient:
-    """Extract a PDF, parse it, then insert or update the patient record."""
-    raw_text = extract_text_from_pdf(pdf_path)
-    data = parse_patient_data(raw_text, filename=pdf_path)
+    """Extract a PDF with Docling chunking, parse it, then insert or update the patient record."""
+    try:
+        from app.services.pdf_extractor import extract_chunks_from_pdf, chunks_to_section_text, chunks_to_sections_dict
+        chunks = extract_chunks_from_pdf(pdf_path)
+        raw_text = chunks_to_section_text(chunks)
+        sections = chunks_to_sections_dict(chunks)
+    except Exception:
+        raw_text = extract_text_from_pdf(pdf_path)
+        sections = None
+    data = parse_patient_data(raw_text, filename=pdf_path, sections=sections)
     return upsert_patient(db, data)
 
 
@@ -25,7 +32,7 @@ def upsert_patient(db: Session, data: dict) -> models.Patient:
         "mrn", "first_name", "last_name", "date_of_birth", "age", "gender",
         "blood_type", "address", "city", "state", "zip_code", "phone",
         "emergency_contact_name", "emergency_contact_relation", "emergency_contact_phone",
-        "raw_pdf_text", "source_pdf_filename",
+        "raw_pdf_text", "source_pdf_filename", "raw_sections",
     ]
 
     if patient is None:
@@ -87,6 +94,7 @@ def upsert_patient(db: Session, data: dict) -> models.Patient:
     return patient
 
 
+
 def get_patient_summary(patient: models.Patient) -> dict:
     """Build a compact summary dict for agent consumption."""
     latest_vitals = (
@@ -133,6 +141,9 @@ def get_patient_summary(patient: models.Patient) -> dict:
             "occupation": social.occupation if social else None,
             "exercise": social.exercise_habits if social else None,
         },
+        # Raw sections extracted by Docling chunking — gives agents full
+        # clinical text per section for anything the regex parser missed.
+        "raw_sections": patient.raw_sections or {},
     }
 
 
