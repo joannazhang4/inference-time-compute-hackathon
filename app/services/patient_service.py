@@ -121,7 +121,7 @@ def get_patient_summary(patient: models.Patient) -> dict:
         "past_illnesses": history.past_illnesses if history else [],
         "surgeries": history.surgeries if history else [],
         "chief_complaint": history.chief_complaint if history else None,
-        "hpi_summary": (history.history_of_present_illness or "")[:500] if history else None,
+        "hpi_summary": (history.history_of_present_illness or "")[:1500] if history else None,
         "family_history": history.family_history if history else {},
         "vitals": {
             "bp": (

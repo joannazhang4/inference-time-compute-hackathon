@@ -240,7 +240,7 @@ def assess_patient(
         with Progress(SpinnerColumn(), TextColumn("[progress.description]{task.description}")) as prog:
             t1 = prog.add_task("Agent 1: Intake & Eligibility Scoring...", total=None)
             # Pipeline runs all three agents internally
-            assessment = pipeline.run_pipeline(db, patient_id, trial.id, force_rerun=force)
+            assessment, _ = pipeline.run_pipeline(db, patient_id, trial.id, force_rerun=force)
             prog.update(t1, description="[green]All agents completed.[/green]")
 
         _print_assessment(assessment, patient, trial)

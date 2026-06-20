@@ -47,10 +47,26 @@ class ReminderStatus(str, PyEnum):
 # Patient core
 # ---------------------------------------------------------------------------
 
+class Coordinator(Base):
+    __tablename__ = "coordinators"
+
+    id = Column(Integer, primary_key=True, index=True)
+    cognito_sub = Column(String(128), unique=True, nullable=False, index=True)
+    email = Column(String(255), unique=True, nullable=False, index=True)
+    first_name = Column(String(100))
+    last_name = Column(String(100))
+    company = Column(String(200))
+    job_position = Column(String(200))
+    created_at = Column(DateTime, default=datetime.utcnow)
+    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+
+
 class Patient(Base):
     __tablename__ = "patients"
 
     id = Column(Integer, primary_key=True, index=True)
+    cognito_sub = Column(String(128), unique=True, nullable=True, index=True)
+    email = Column(String(255), unique=True, nullable=True, index=True)
     mrn = Column(String(50), unique=True, nullable=False, index=True)
     first_name = Column(String(100))
     last_name = Column(String(100))

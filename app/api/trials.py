@@ -190,7 +190,7 @@ def assess_patient(
     force_rerun: bool = False,
     db: Session = Depends(get_db),
 ):
-    """Run the 3-agent pipeline for a patient against a trial."""
+    """Run the 2-agent pipeline for a patient against a trial."""
     trial = db.query(models.ClinicalTrial).filter_by(trial_id=trial_id).first()
     if not trial:
         raise HTTPException(status_code=404, detail="Trial not found")
@@ -199,7 +199,7 @@ def assess_patient(
     if not open_:
         raise HTTPException(status_code=409, detail=f"Recruitment is closed. {reason}")
 
-    assessment = run_pipeline(db, patient_id, trial.id, force_rerun=force_rerun)
+    assessment, pipeline_steps = run_pipeline(db, patient_id, trial.id, force_rerun=force_rerun)
 
     return {
         "assessment_id": assessment.id,
@@ -207,13 +207,8 @@ def assess_patient(
         "trial_id": trial_id,
         "composite_score": assessment.composite_score,
         "is_eligible": assessment.is_eligible,
-        "agent1_reasoning": assessment.agent1_reasoning,
-        "agent2_verdict": assessment.agent2_verdict,
-        "agent2_confidence": assessment.agent2_confidence,
-        "agent2_reasoning": assessment.agent2_reasoning,
         "action_type": assessment.action_type,
         "action_priority": assessment.action_priority,
-        "action_reasoning": assessment.action_reasoning,
         "follow_up_weeks": assessment.follow_up_weeks,
         "coordinator_notes": assessment.coordinator_notes,
         "scores": {
@@ -225,6 +220,7 @@ def assess_patient(
             "allergies": assessment.score_allergies,
             "social_history": assessment.score_social_history,
         },
+        "pipeline_steps": pipeline_steps,
     }
 
 

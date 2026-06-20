@@ -79,6 +79,7 @@ def _call_anthropic(system_prompt: str, user_message: str, max_tokens: int) -> d
     response = client.messages.create(
         model=_CLAUDE_MODEL,
         max_tokens=max_tokens,
+        temperature=0.1,
         system=[{
             "type": "text",
             "text": system_prompt,
